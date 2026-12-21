@@ -21,6 +21,7 @@ final class ThermalSession {
     static { System.loadLibrary("uvciso"); }
 
     static native int grab(int fd, int ep, int pktSize, byte[] out, int timeoutMs, int[] stats);
+    static native int urbConfig();
 
     static final int W = 256, H = 192;
     static final int XU_UNIT = 4;
@@ -217,12 +218,18 @@ final class ThermalSession {
     }
 
     final int[] stats = new int[16];
+    private int lastCfg = -1;
 
     byte[] grabFrame(int timeoutMs) {
         byte[] f = new byte[frameSize];
         int n = grab(conn.getFileDescriptor(), ep, pkt, f, timeoutMs, stats);
+        int cfg = urbConfig();
+        if (cfg != lastCfg) {
+            lastCfg = cfg;
+            log.l(String.format(Locale.US, "USB kuyruğu: URB başına %d paket × %d URB", cfg >> 8, cfg & 0xFF));
+        }
         if (n > 0) return f;
-        log.l("!! Kare alınamadı (sonuç=" + n + ") " + statsString());
+        log.l("!! Kare alınamadı (sonuç=" + n + (n == -12 ? " = çekirdek USB belleği vermedi" : "") + ") " + statsString());
         return null;
     }
 

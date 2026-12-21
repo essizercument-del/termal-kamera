@@ -13,8 +13,14 @@
 #include <poll.h>
 #include <time.h>
 
-#define NURB 8
-#define NPKT 32
+#define NURB 16
+#define NPKT_MAX 32
+
+/* URB başına paket sayısı. Bazı çekirdekler (ör. Xiaomi / Android 16) büyük tek parça
+ * URB tamponunu ENOMEM ile reddediyor; o zaman küçültülerek yeniden denenir ve
+ * çalışan değer sonraki çağrılar için hatırlanır. */
+static int g_npkt = 32;
+static int g_nurb_ok = 0;
 
 /* stats dizisi indeksleri */
 enum {
@@ -82,25 +88,43 @@ Java_com_ercument_termalkamera_ThermalSession_grab(JNIEnv *env, jclass cls, jint
     int pending[NURB];
     memset(urbs, 0, sizeof(urbs));
     memset(pending, 0, sizeof(pending));
-    const size_t urbsz = sizeof(struct usbdevfs_urb) + NPKT * sizeof(struct usbdevfs_iso_packet_desc);
+    const size_t urbsz = sizeof(struct usbdevfs_urb) + NPKT_MAX * sizeof(struct usbdevfs_iso_packet_desc);
 
     int result = 0;
-    for (int i = 0; i < NURB; i++) {
-        struct usbdevfs_urb *u = (struct usbdevfs_urb *) calloc(1, urbsz);
-        void *buf = malloc((size_t) pktSize * NPKT);
-        if (!u || !buf) { free(u); free(buf); result = -ENOMEM; goto done; }
-        u->type = USBDEVFS_URB_TYPE_ISO;
-        u->endpoint = (unsigned char) ep;
-        u->flags = USBDEVFS_URB_ISO_ASAP;
-        u->buffer = buf;
-        u->buffer_length = pktSize * NPKT;
-        u->number_of_packets = NPKT;
-        u->usercontext = (void *) (intptr_t) i;
-        for (int k = 0; k < NPKT; k++) u->iso_frame_desc[k].length = (unsigned int) pktSize;
-        urbs[i] = u;
-        if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { result = -errno; goto done; }
-        pending[i] = 1;
+    int npkt = g_npkt, nsub = 0;
+    for (;;) {
+        /* toplam kuyruk ~256 paket kalsın: küçük URB → daha çok URB */
+        int want = 256 / npkt;
+        if (want > NURB) want = NURB;
+        if (want < 2) want = 2;
+        int err = 0;
+        nsub = 0;
+        for (int i = 0; i < want; i++) {
+            struct usbdevfs_urb *u = (struct usbdevfs_urb *) calloc(1, urbsz);
+            void *buf = malloc((size_t) pktSize * npkt);
+            if (!u || !buf) { free(u); free(buf); err = ENOMEM; break; }
+            u->type = USBDEVFS_URB_TYPE_ISO;
+            u->endpoint = (unsigned char) ep;
+            u->flags = USBDEVFS_URB_ISO_ASAP;
+            u->buffer = buf;
+            u->buffer_length = pktSize * npkt;
+            u->number_of_packets = npkt;
+            u->usercontext = (void *) (intptr_t) i;
+            for (int k = 0; k < npkt; k++) u->iso_frame_desc[k].length = (unsigned int) pktSize;
+            urbs[i] = u;
+            if (ioctl(fd, USBDEVFS_SUBMITURB, u) < 0) { err = errno; break; }
+            pending[i] = 1;
+            nsub++;
+        }
+        if (nsub >= 2 && (err == 0 || err == ENOMEM)) break;   /* en az 2 URB kuyrukta: yeter */
+        cleanup(fd, urbs, pending);
+        memset(pending, 0, sizeof(pending));
+        if (err == ENOMEM && npkt > 1) { npkt /= 2; continue; }
+        result = err ? -err : -ENOMEM;
+        goto done;
     }
+    g_npkt = npkt;
+    g_nurb_ok = nsub;
 
     int fid = -1, started = 0, done = 0;
     size_t len = 0;
@@ -178,7 +202,7 @@ Java_com_ercument_termalkamera_ThermalSession_grab(JNIEnv *env, jclass cls, jint
         if (done) { result = expected; break; }
 
         /* URB'yi yeniden gönder */
-        for (int k = 0; k < NPKT; k++) {
+        for (int k = 0; k < npkt; k++) {
             r->iso_frame_desc[k].length = (unsigned int) pktSize;
             r->iso_frame_desc[k].actual_length = 0;
             r->iso_frame_desc[k].status = 0;
@@ -198,4 +222,11 @@ done:
         (*env)->SetIntArrayRegion(env, statsArr, 0, ST_N, stats);
     }
     return result;
+}
+
+/* Son başarılı ayar: (paket/URB << 8) | URB sayısı — log için */
+JNIEXPORT jint JNICALL
+Java_com_ercument_termalkamera_ThermalSession_urbConfig(JNIEnv *env, jclass cls) {
+    (void) env; (void) cls;
+    return (g_npkt << 8) | g_nurb_ok;
 }

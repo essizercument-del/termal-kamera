@@ -67,20 +67,33 @@ final class ThermalSession {
         int ifn = vs0.getId();
         int need = lastPayload;
 
-        // Paket boyu yetecek en küçük alt ayarı seç
-        UsbInterface best = null, largest = null;
-        int bestSz = Integer.MAX_VALUE, largestSz = 0;
+        // Aday sırası: önce tek işlemli (mult=1) modlar büyükten küçüğe, sonra çok işlemli modlar.
+        // Bazı telefonlar (ör. Xiaomi / Android 16) mult>1 "yüksek bant" ISO modlarında hiç veri vermiyor.
+        java.util.List<UsbInterface> single = new java.util.ArrayList<>(), multi = new java.util.ArrayList<>();
+        UsbInterface forced = null;
         for (int i = 0; i < dev.getInterfaceCount(); i++) {
             UsbInterface f = dev.getInterface(i);
             if (f.getId() != ifn || f.getAlternateSetting() == 0 || f.getEndpointCount() == 0) continue;
-            UsbEndpoint e = f.getEndpoint(0);
-            int mp = e.getMaxPacketSize();
-            int sz = (mp & 0x7FF) * (((mp >> 11) & 3) + 1);
-            if (sz > largestSz) { largestSz = sz; largest = f; }
-            if (sz >= need && sz < bestSz) { bestSz = sz; best = f; }
-            if (f.getAlternateSetting() == forceAlt) { best = f; bestSz = -1; break; }
+            if (f.getAlternateSetting() == forceAlt) forced = f;
+            int mp = f.getEndpoint(0).getMaxPacketSize();
+            if (((mp >> 11) & 3) == 0) single.add(f); else multi.add(f);
         }
-        vsAlt = best != null ? best : largest;
+        java.util.Comparator<UsbInterface> bySize = (a, b) -> Integer.compare(pktOf(b), pktOf(a));
+        single.sort(bySize);
+        multi.sort((a, b) -> Integer.compare(pktOf(a), pktOf(b)));
+        candidates.clear();
+        // tek işlemli modlarda kare akışına yetmeyecek kadar küçük olanları (8000 mikro-kare/sn) sona at
+        long needBps = (long) frameSize * 25;
+        java.util.List<UsbInterface> small = new java.util.ArrayList<>();
+        for (UsbInterface f : single) { if ((long) pktOf(f) * 8000 >= needBps) candidates.add(f); else small.add(f); }
+        candidates.addAll(multi);
+        candidates.addAll(small);
+        if (forced != null) vsAlt = forced;
+        else if (candidates.isEmpty()) vsAlt = null;
+        else {
+            vsAlt = candidates.get(Math.floorMod(altTry, candidates.size()));
+            if (goodAlt > 0) for (UsbInterface f : candidates) if (f.getAlternateSetting() == goodAlt) vsAlt = f;
+        }
         if (vsAlt == null) { log.l("!! ISO alt ayar bulunamadı"); return false; }
         UsbEndpoint e = vsAlt.getEndpoint(0);
         int mp = e.getMaxPacketSize();
@@ -123,6 +136,17 @@ final class ThermalSession {
     }
 
     int forceAlt = -1;
+    /** Ölçüm ekranı için: çalıştığı görülen alt ayar (-1 bilinmiyor) ve denenen aday sırası */
+    static volatile int goodAlt = -1;
+    static volatile int altTry = 0;
+    private final java.util.List<UsbInterface> candidates = new java.util.ArrayList<>();
+
+    int alt() { return vsAlt == null ? -1 : vsAlt.getAlternateSetting(); }
+
+    private static int pktOf(UsbInterface f) {
+        int mp = f.getEndpoint(0).getMaxPacketSize();
+        return (mp & 0x7FF) * (((mp >> 11) & 3) + 1);
+    }
     private int lastPayload;
 
     /** UVC PROBE + COMMIT: format #1, istenen kare, 25 fps */

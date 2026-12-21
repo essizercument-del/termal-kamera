@@ -56,6 +56,7 @@ public class CameraActivity extends Activity {
         usb = (UsbManager) getSystemService(Context.USB_SERVICE);
         try {
             rotDeg = getSharedPreferences("kamera", 0).getInt("rotDeg", 90);
+            ThermalSession.goodAlt = getSharedPreferences("kamera", 0).getInt("goodAlt", -1);
             mirror = getSharedPreferences("kamera", 0).getBoolean("mirror", false);
         } catch (Throwable ignored) {}
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -169,6 +170,10 @@ public class CameraActivity extends Activity {
         if (mirror) m.postScale(-1, 1);
         m.postRotate(rotDeg);
         return android.graphics.Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+    }
+
+    private void saveGoodAlt(int a) {
+        try { getSharedPreferences("kamera", 0).edit().putInt("goodAlt", a).apply(); } catch (Throwable ignored) {}
     }
 
     private void redraw() { if (lastRaw != null) img.setImageBitmap(orient(lastRaw)); }
@@ -297,11 +302,24 @@ public class CameraActivity extends Activity {
                     s.heartbeatIfDue();
                     byte[] f = s.grabFrame(2000);
                     if (f == null) {
-                        if (++fail >= 3) break;
+                        if (++fail >= 3) {
+                            if (frames == 0) {     // bu modda hiç kare gelmedi → sıradaki modu dene
+                                log("alt=" + s.alt() + " modunda kare gelmedi, sıradaki mod denenecek");
+                                ThermalSession.goodAlt = -1;
+                                ThermalSession.altTry++;
+                                saveGoodAlt(-1);
+                            }
+                            break;
+                        }
                         status("Görüntü bekleniyor...");
                         continue;
                     }
                     fail = 0;
+                    if (frames == 0 && ThermalSession.goodAlt != s.alt()) {
+                        ThermalSession.goodAlt = s.alt();
+                        saveGoodAlt(s.alt());
+                        log("çalışan mod kaydedildi: alt=" + s.alt());
+                    }
                     if (++frames == 1 || frames % 100 == 0) {
                         log(String.format(Locale.US, "kare #%d (%.1f sn)", frames, (SystemClock.elapsedRealtime() - t0) / 1000.0));
                     }
